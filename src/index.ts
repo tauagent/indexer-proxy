@@ -35,7 +35,11 @@ const INDEXER_HOST_MAP = {
   'regen-upgrade': 'regen-testnet.indexer.zone',
 }
 
-const queryIndexer = async ({ API_KEY }: Env, url: URL) => {
+const queryIndexer = async (
+  { API_KEY }: Env,
+  url: URL,
+  options?: { method?: string; headers?: Headers; body?: string }
+) => {
   // Get first path segment to match chain ID and get host.
   const chainId = url.pathname.split('/')[1]
   const host =
@@ -51,11 +55,26 @@ const queryIndexer = async ({ API_KEY }: Env, url: URL) => {
   // Forward the rest of the path to the indexer.
   url.pathname = '/' + url.pathname.split('/').slice(2).join('/')
 
+  // Build headers, forwarding relevant ones from the original request.
+  const headers = new Headers()
+  headers.set('X-Api-Key', API_KEY)
+  if (options?.headers) {
+    // Forward Content-Type and other relevant headers
+    const contentType = options.headers.get('Content-Type')
+    if (contentType) headers.set('Content-Type', contentType)
+    // Forward any X- headers (like X-Deposit-Webhook-Token)
+    options.headers.forEach((value, key) => {
+      if (key.toLowerCase().startsWith('x-') && key.toLowerCase() !== 'x-api-key') {
+        headers.set(key, value)
+      }
+    })
+  }
+
   // Get response and add CORS header to response.
   const response = await fetch(url.toString(), {
-    headers: {
-      'X-Api-Key': API_KEY,
-    },
+    method: options?.method || 'GET',
+    headers,
+    body: options?.body,
   })
 
   return {
@@ -87,7 +106,7 @@ export default {
         return new Response(null, {
           headers: {
             'Access-Control-Allow-Origin': origin,
-            'Access-Control-Allow-Methods': 'GET,HEAD,POST,OPTIONS',
+            'Access-Control-Allow-Methods': 'GET,HEAD,POST,PATCH,DELETE,OPTIONS',
             'Access-Control-Max-Age': '86400',
             'Access-Control-Allow-Headers': corsRequestHeaders,
           },
@@ -96,44 +115,18 @@ export default {
         // Handle standard OPTIONS request.
         return new Response(null, {
           headers: {
-            Allow: 'GET, HEAD, POST, OPTIONS',
+            Allow: 'GET, HEAD, POST, PATCH, DELETE, OPTIONS',
           },
         })
       }
-    } else if (method === 'GET') {
-      // Proxy one request.
-      try {
-        const response = await queryIndexer(env, new URL(request.url))
-        const contentType = response.headers.get('Content-Type')
-        return new Response(response.body, {
-          status: response.status,
-          headers: {
-            ...(contentType && {
-              'Content-Type': contentType,
-            }),
-            'Access-Control-Allow-Origin': '*',
-          },
-        })
-      } catch (err) {
-        console.error(err)
+    }
 
-        if (err instanceof Response) {
-          return err
-        }
-
-        throw new Response(
-          `Unexpected server error: ${
-            err instanceof Error ? err.message : err
-          }`,
-          { status: 500 }
-        )
-      }
-    } else if (
+    // Handle batch requests (POST to /batch).
+    if (
       method === 'POST' &&
       url.pathname.split('/')[1] === 'batch' &&
       url.pathname.split('/').length <= 3
     ) {
-      // Batch requests.
       const paths = await request.json()
       if (!Array.isArray(paths)) {
         return new Response('Invalid request', { status: 400 })
@@ -163,6 +156,43 @@ export default {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+          },
+        })
+      } catch (err) {
+        console.error(err)
+
+        if (err instanceof Response) {
+          return err
+        }
+
+        throw new Response(
+          `Unexpected server error: ${
+            err instanceof Error ? err.message : err
+          }`,
+          { status: 500 }
+        )
+      }
+    }
+
+    // Proxy GET, POST, PATCH, DELETE requests to the indexer.
+    if (['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) {
+      try {
+        const body = ['POST', 'PATCH'].includes(method)
+          ? await request.text()
+          : undefined
+
+        const response = await queryIndexer(env, new URL(request.url), {
+          method,
+          headers: request.headers,
+          body,
+        })
+
+        const contentType = response.headers.get('Content-Type')
+        return new Response(response.body, {
+          status: response.status,
+          headers: {
+            ...(contentType && { 'Content-Type': contentType }),
             'Access-Control-Allow-Origin': '*',
           },
         })
